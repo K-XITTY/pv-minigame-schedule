@@ -56,9 +56,9 @@ EVENTS = {
     }
 }
 
-
-
 def send_discord(event, start_time, test=False):
+    import subprocess
+
     if test:
         title = "Discord Reminder Test"
         description = (
@@ -68,9 +68,7 @@ def send_discord(event, start_time, test=False):
         timestamp = datetime.now(TIMEZONE)
     else:
         title = f"{event} starts in 5 minutes!"
-        description = (
-            "Get ready to join the PlayVille minigame!"
-        )
+        description = "Get ready to join the PlayVille minigame!"
         timestamp = start_time
 
     embed = {
@@ -107,24 +105,28 @@ def send_discord(event, start_time, test=False):
         "embeds": [embed]
     }
 
-    request = Request(
-        WEBHOOK_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "PlayVilleMinigameReminders/1.0 (Discord Webhook)"
-        },
-        method="POST"
+    result = subprocess.run(
+        [
+            "curl",
+            "-sS",
+            "-f",
+            "-X", "POST",
+            "-H", "Content-Type: application/json",
+            "-H", "User-Agent: GitHubActions-PlayVille/1.0",
+            "-d", json.dumps(payload),
+            WEBHOOK_URL
+        ],
+        capture_output=True,
+        text=True
     )
 
-    try:
-        with urlopen(request, timeout=30) as response:
-            print(f"Discord response: {response.status}")
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Discord webhook failed: {result.stderr} {result.stdout}"
+        )
 
-    except HTTPError as error:
-        print(f"Discord error status: {error.code}")
-        print(f"Discord error details: {error.read().decode('utf-8')}")
-        raise
+    print(f"Discord reminder sent: {event}")
+
 
 def load_seen():
     if not STATE_FILE.exists():
