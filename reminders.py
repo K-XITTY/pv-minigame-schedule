@@ -114,8 +114,8 @@ def send_discord(event, start_time, test=False):
     )
 
     try:
-    with urlopen(request, timeout=30) as response:
-        print(f"Discord response: {response.status}")
+        with urlopen(request, timeout=30) as response:
+            print(f"Discord response: {response.status}")
 except HTTPError as error:
     print(f"Discord error status: {error.code}")
     print(f"Discord error details: {error.read().decode('utf-8')}")
