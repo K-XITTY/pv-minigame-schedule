@@ -67,7 +67,7 @@ def send_discord(event, start_time, test=False):
         )
         timestamp = datetime.now(TIMEZONE)
     else:
-        title = f"{event} starts in 5 minutes!"
+        title = f"{event} starts in 3 minutes!"
         description = "Get ready to join the PlayVille minigame!"
         timestamp = start_time
 
@@ -167,8 +167,8 @@ def get_due_events(now):
 
                 remaining = start - now
 
-                # Send during the 5-minute reminder window.
-                if timedelta(0) <= remaining <= timedelta(minutes=5):
+                # Send during the 3-minute reminder window.
+                if timedelta(0) <= remaining <= timedelta(minutes=3):
                     due.append((event, start))
 
     return due
