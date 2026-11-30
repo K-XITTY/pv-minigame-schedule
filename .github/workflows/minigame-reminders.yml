@@ -35,6 +35,18 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check Discord webhook connection
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          curl -sS -o response.txt -w "HTTP Status: %{http_code}\n" \
+            -H "Content-Type: application/json" \
+            -H "User-Agent: GitHubActions-PlayVille/1.0" \
+            -d '{"content":"PlayVille webhook connection test"}' \
+            "$DISCORD_WEBHOOK_URL"
+
+          cat response.txt
+
       - name: Run minigame reminders
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
