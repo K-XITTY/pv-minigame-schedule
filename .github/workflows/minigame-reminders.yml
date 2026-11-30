@@ -1,0 +1,57 @@
+
+name: PlayVille Minigame Reminders
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+      timezone: "America/Denver"
+
+  workflow_dispatch:
+    inputs:
+      test_notification:
+        description: "Send a test Discord message"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: playville-minigame-reminders
+  cancel-in-progress: false
+
+jobs:
+  reminders:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run minigame reminders
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TEST_NOTIFICATION: ${{ inputs.test_notification || false }}
+        run: python reminders.py
+
+      - name: Save reminder history
+        if: always()
+        run: |
+          if [ -f seen_reminders.json ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git add seen_reminders.json
+
+            if ! git diff --cached --quiet; then
+              git commit -m "Update minigame reminder history"
+              git push
+            fi
+          fi
