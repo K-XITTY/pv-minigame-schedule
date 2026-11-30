@@ -110,7 +110,10 @@ def send_discord(event, start_time, test=False):
     request = Request(
         WEBHOOK_URL,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "PlayVilleMinigameReminders/1.0 (Discord Webhook)"
+        },
         method="POST"
     )
 
