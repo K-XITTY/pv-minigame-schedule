@@ -134,11 +134,20 @@ def send_discord(webhook_url, event, start_time, test=False):
         method="POST"
     )
 
+    try:
     with urlopen(request, timeout=15) as response:
         if response.status not in (200, 204):
             raise RuntimeError(
                 f"Discord returned status {response.status}"
             )
+
+    except HTTPError as error:
+        error_details = error.read().decode("utf-8", errors="replace")
+        print(
+            f"Discord rejected notification "
+            f"(HTTP {error.code}): {error_details}"
+        )
+        raise
 
     print(f"Discord reminder sent: {event}")
 
