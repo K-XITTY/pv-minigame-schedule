@@ -37,7 +37,8 @@ jobs:
 
       - name: Run minigame reminders
         env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          SUBSCRIBER_API_URL: ${{ secrets.SUBSCRIBER_API_URL }}
+          SUBSCRIBER_API_KEY: ${{ secrets.SUBSCRIBER_API_KEY }}
           TEST_NOTIFICATION: ${{ inputs.test_notification || false }}
         run: python reminders.py
 
