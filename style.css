@@ -232,3 +232,90 @@ td.boatrace {
   font-size: 16px;
   color: #aaa;
 }
+
+
+/* Discord subscription section */
+.subscription-section {
+  max-width: 650px;
+  margin: 40px auto 20px;
+  padding: 25px;
+  background: #1a1a1a;
+  border: 1px solid #444;
+  border-radius: 10px;
+}
+
+.subscription-section h2 {
+  color: #ffcc00;
+  margin-top: 0;
+}
+
+.subscription-section p {
+  color: #ccc;
+  line-height: 1.6;
+}
+
+.subscription-section label {
+  display: block;
+  margin: 18px 0 8px;
+  color: #eee;
+  font-weight: bold;
+}
+
+.subscription-section input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 12px;
+  background: #222;
+  color: #eee;
+  border: 1px solid #555;
+  border-radius: 5px;
+  font-size: 14px;
+}
+
+.subscription-section input:focus {
+  outline: none;
+  border-color: #ffcc00;
+}
+
+.subscription-section button {
+  margin-top: 15px;
+  padding: 10px 18px;
+  background: #ffcc00;
+  color: #111;
+  border: 1px solid #ffcc00;
+  border-radius: 5px;
+  font-weight: bold;
+}
+
+.subscription-section button:hover {
+  background: #e6b800;
+}
+
+.subscription-section button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.turnstile-container {
+  margin-top: 18px;
+}
+
+#subscription-status {
+  margin-top: 15px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+#subscription-status a {
+  color: #ffcc00;
+}
+
+#unsubscribe-section {
+  margin-top: 20px;
+}
+
+@media (max-width: 768px) {
+  .subscription-section {
+    padding: 18px;
+  }
+}
