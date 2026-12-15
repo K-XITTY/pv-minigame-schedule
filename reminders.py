@@ -9,7 +9,8 @@ from zoneinfo import ZoneInfo
 
 # Configuration
 TIMEZONE = ZoneInfo("America/Denver")
-WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
+API_URL = os.environ["SUBSCRIBER_API_URL"].rstrip("/")
+API_KEY = os.environ["SUBSCRIBER_API_KEY"]
 STATE_FILE = Path("seen_reminders.json")
 TEST_NOTIFICATION = os.getenv("TEST_NOTIFICATION", "false").lower() == "true"
 
@@ -56,9 +57,27 @@ EVENTS = {
     }
 }
 
-def send_discord(event, start_time, test=False):
-    import subprocess
+def get_subscribers():
+    request = Request(
+        f"{API_URL}/subscribers",
+        headers={
+            "Authorization": f"Bearer {API_KEY}",
+            "User-Agent": "GitHubActions-PlayVille/1.0"
+        }
+    )
 
+    try:
+        with urlopen(request, timeout=15) as response:
+            data = json.loads(response.read().decode("utf-8"))
+
+        return data["subscribers"]
+
+    except (HTTPError, OSError, KeyError, json.JSONDecodeError) as error:
+        print(f"Failed to retrieve subscribers: {error}")
+        raise
+
+
+def send_discord(webhook_url, event, start_time, test=False):
     if test:
         title = "Discord Reminder Test"
         description = (
@@ -105,28 +124,23 @@ def send_discord(event, start_time, test=False):
         "embeds": [embed]
     }
 
-    result = subprocess.run(
-        [
-            "curl",
-            "-sS",
-            "-f",
-            "-X", "POST",
-            "-H", "Content-Type: application/json",
-            "-H", "User-Agent: GitHubActions-PlayVille/1.0",
-            "-d", json.dumps(payload),
-            WEBHOOK_URL
-        ],
-        capture_output=True,
-        text=True
+    request = Request(
+        webhook_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "GitHubActions-PlayVille/1.0"
+        },
+        method="POST"
     )
 
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"Discord webhook failed: {result.stderr} {result.stdout}"
-        )
+    with urlopen(request, timeout=15) as response:
+        if response.status not in (200, 204):
+            raise RuntimeError(
+                f"Discord returned status {response.status}"
+            )
 
     print(f"Discord reminder sent: {event}")
-
 
 def load_seen():
     if not STATE_FILE.exists():
@@ -174,38 +188,87 @@ def get_due_events(now):
     return due
 
 
+
 def main():
+    subscribers = get_subscribers()
+
+    if not subscribers:
+        print("No active subscribers found.")
+        return
+
+    print(f"Active subscribers: {len(subscribers)}")
+
     if TEST_NOTIFICATION:
-        send_discord("Test", None, test=True)
-        print("Test notification sent.")
+        failures = []
+
+        for subscriber in subscribers:
+            try:
+                send_discord(
+                    subscriber["webhookUrl"],
+                    "Test",
+                    None,
+                    test=True
+                )
+            except (HTTPError, OSError) as error:
+                print(
+                    f"Failed to send test to subscriber "
+                    f"{subscriber['id']}: {error}"
+                )
+                failures.append(subscriber["id"])
+
+        if failures:
+            raise RuntimeError(
+                f"Failed to send test notifications to "
+                f"{len(failures)} subscriber(s)."
+            )
+
+        print("All test notifications sent successfully.")
         return
 
     now = datetime.now(TIMEZONE)
     seen = load_seen()
-
     due_events = get_due_events(now)
+    failures = []
 
     for event, start in due_events:
-        reminder_id = f"{event}|{start.isoformat()}"
+        for subscriber in subscribers:
+            reminder_id = (
+                f"{subscriber['id']}|{event}|{start.isoformat()}"
+            )
 
-        if reminder_id in seen:
-            print(f"Already reminded: {reminder_id}")
-            continue
+            if reminder_id in seen:
+                print(f"Already reminded: {reminder_id}")
+                continue
 
-        print(f"Sending reminder: {event} at {start}")
+            print(
+                f"Sending {event} reminder to "
+                f"subscriber {subscriber['id']}"
+            )
 
-        try:
-            send_discord(event, start)
-            seen.add(reminder_id)
-        except (HTTPError, OSError) as error:
-            print(f"Failed to send reminder: {error}")
-            raise
+            try:
+                send_discord(
+                    subscriber["webhookUrl"],
+                    event,
+                    start
+                )
+                seen.add(reminder_id)
+
+            except (HTTPError, OSError) as error:
+                print(
+                    f"Failed to send to subscriber "
+                    f"{subscriber['id']}: {error}"
+                )
+                failures.append(reminder_id)
 
     save_seen(seen)
 
     print(f"Checked schedule at {now.isoformat()}")
     print(f"Events requiring reminders: {len(due_events)}")
 
+    if failures:
+        raise RuntimeError(
+            f"Failed to send {len(failures)} subscriber reminder(s)."
+        )
 
 if __name__ == "__main__":
     main()
