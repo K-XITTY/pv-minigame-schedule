@@ -117,7 +117,16 @@ def build_payload(event, start_time, now, test=False):
         "footer": {"text": "PlayVille Minigame Schedule"},
     }
 
-    return {"username": "PlayVille Reminders", "embeds": [embed]}
+    payload = {"username": "PlayVille Reminders", "embeds": [embed]}
+
+    # Optional role ping (real reminders only). Mentions inside an embed don't
+    # notify anyone, so the mention goes in `content`.
+    role_id = os.getenv("PING_ROLE_ID", "").strip()
+    if role_id.isdigit() and not test:
+        payload["content"] = f"<@&{role_id}>"
+        payload["allowed_mentions"] = {"roles": [role_id]}
+
+    return payload
 
 
 def retry_delay(error, body, attempt):

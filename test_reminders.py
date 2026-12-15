@@ -100,6 +100,36 @@ class Payload(unittest.TestCase):
                 self.assertEqual(embed["title"], f"🐻 AB Quiz {text}!")
 
 
+class RolePing(unittest.TestCase):
+    START = at(2026, 12, 14, 8, 10)
+    NOW = at(2026, 12, 14, 8, 7)
+
+    def payload(self, role_id, test=False):
+        with patch.dict(os.environ, {"PING_ROLE_ID": role_id}):
+            return reminders.build_payload("AB Quiz", self.START, self.NOW, test)
+
+    def test_pings_role_when_configured(self):
+        p = self.payload("123456789012345678")
+        self.assertEqual(p["content"], "<@&123456789012345678>")
+        self.assertEqual(p["allowed_mentions"], {"roles": ["123456789012345678"]})
+
+    def test_no_ping_when_unset_or_blank(self):
+        for value in ("", "   "):
+            with self.subTest(value=value):
+                p = self.payload(value)
+                self.assertNotIn("content", p)
+                self.assertNotIn("allowed_mentions", p)
+
+    def test_ignores_malformed_role_id(self):
+        p = self.payload("@everyone")
+        self.assertNotIn("content", p)
+        self.assertNotIn("allowed_mentions", p)
+
+    def test_test_notification_never_pings(self):
+        p = self.payload("123456789012345678", test=True)
+        self.assertNotIn("content", p)
+
+
 class PostJson(unittest.TestCase):
     def test_retries_429_using_retry_after(self):
         err = http_error(429, headers={"Retry-After": "1.5"})
