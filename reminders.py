@@ -1,268 +1,352 @@
-"""Offline verification for reminders.py. Run: python -m unittest -v"""
-import io
 import json
+import math
 import os
-import tempfile
-import unittest
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
-import reminders
+# Configuration
+TIMEZONE = ZoneInfo("America/Denver")
+STATE_FILE = Path("seen_reminders.json")
+USER_AGENT = "GitHubActions-PlayVille/1.0"
 
-TZ = reminders.TIMEZONE
-HOOK = "https://discord.test/hook"
-SUBS = [
-    {"id": "a", "webhookUrl": "https://discord.test/a"},
-    {"id": "b", "webhookUrl": "https://discord.test/b"},
-]
+# Timing and rate-limit settings
+REMINDER_WINDOW = timedelta(minutes=5)  # remind when an event is 0-5 min away
+SEEN_TTL = timedelta(days=2)            # forget sent-reminder records after this
+SEND_DELAY = 0.35                       # pause between sends (~3 per second)
+MAX_RETRIES = 3                         # retries per send on HTTP 429 / 5xx
+MAX_RETRY_WAIT = 30                     # never sleep longer than this (seconds)
+RUN_BUDGET_SECONDS = 240                # stop sending before the 5-min job timeout
+
+# Keep this schedule synchronized with index.html.
+EVERY_TWO_HOURS = [f"{hour:02d}:10" for hour in range(6, 23, 2)]  # 06:10 ... 22:10
+
+EVENTS = {
+    "AB Quiz": {
+        "Monday": EVERY_TWO_HOURS,
+        "Thursday": EVERY_TWO_HOURS,
+        "Sunday": ["06:10", "12:10", "18:10"],
+    },
+    "Memory Match": {
+        "Tuesday": EVERY_TWO_HOURS,
+        "Friday": EVERY_TWO_HOURS,
+        "Sunday": ["08:10", "14:10", "20:10"],
+    },
+    "Boat Race": {
+        "Wednesday": EVERY_TWO_HOURS,
+        "Saturday": EVERY_TWO_HOURS,
+        "Sunday": ["10:10", "16:10", "22:10"],
+    },
+}
 
 
-def at(y, m, d, hh, mm, ss=0):
-    return datetime(y, m, d, hh, mm, ss, tzinfo=TZ)
+class DeadWebhook(Exception):
+    """The webhook no longer exists (deleted or invalid); retrying is pointless."""
 
 
-def http_error(code, body=b"{}", headers=None):
-    return HTTPError(HOOK, code, "err", headers or {}, io.BytesIO(body))
+def get_subscribers():
+    api_url = os.environ["SUBSCRIBER_API_URL"].rstrip("/")
+    api_key = os.environ["SUBSCRIBER_API_KEY"]
+
+    request = Request(
+        f"{api_url}/subscribers",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": USER_AGENT,
+        },
+    )
+
+    try:
+        with urlopen(request, timeout=15) as response:
+            data = json.loads(response.read().decode("utf-8"))
+
+        return data["subscribers"]
+
+    except (HTTPError, OSError, KeyError, json.JSONDecodeError) as error:
+        print(f"Failed to retrieve subscribers: {error}")
+        raise
 
 
-def ok():
-    response = MagicMock()
-    response.status = 204
-    response.__enter__.return_value = response
-    return response
+def lead_text(remaining):
+    minutes = math.ceil(remaining.total_seconds() / 60)
+    if minutes <= 0:
+        return "starts now"
+    return f"starts in {minutes} minute{'s' if minutes != 1 else ''}"
 
 
-class DueEvents(unittest.TestCase):
-    def labels(self, now):
-        return [(e, s.strftime("%H:%M")) for e, s in reminders.get_due_events(now)]
+def build_payload(event, start_time, now, test=False):
+    if test:
+        title = "Discord Reminder Test"
+        description = (
+            "Your PlayVille minigame reminder system "
+            "is successfully connected!"
+        )
+        timestamp = now
+    else:
+        title = f"{event} {lead_text(start_time - now)}!"
+        description = "Get ready to join the PlayVille minigame!"
+        timestamp = start_time
 
-    def test_fires_three_minutes_before(self):
-        # Monday 2026-12-14
-        self.assertEqual(self.labels(at(2026, 12, 14, 8, 7)), [("AB Quiz", "08:10")])
+    embed = {
+        "title": f"🐻 {title}",
+        "description": description,
+        "color": 0x8B5CF6,
+        "fields": [
+            {
+                "name": "Event",
+                "value": event if not test else "Test notification",
+                "inline": True,
+            },
+            {
+                "name": "Starts",
+                "value": (
+                    timestamp.strftime("%A, %I:%M %p")
+                    if not test else "Test"
+                ),
+                "inline": True,
+            },
+            {
+                "name": "Timezone",
+                "value": "America/Denver",
+                "inline": True,
+            },
+        ],
+        "footer": {"text": "PlayVille Minigame Schedule"},
+    }
 
-    def test_fires_exactly_at_start(self):
-        self.assertEqual(self.labels(at(2026, 12, 14, 8, 10)), [("AB Quiz", "08:10")])
+    return {"username": "PlayVille Reminders", "embeds": [embed]}
 
-    def test_not_too_early(self):
-        self.assertEqual(self.labels(at(2026, 12, 14, 8, 4)), [])
 
-    def test_not_after_start(self):
-        self.assertEqual(self.labels(at(2026, 12, 14, 8, 10, 1)), [])
+def retry_delay(error, body, attempt):
+    """Seconds to wait before retrying: Retry-After header, then Discord's
+    JSON retry_after, then exponential backoff."""
+    candidates = []
+    if error.headers:
+        candidates.append(error.headers.get("Retry-After"))
+    try:
+        candidates.append(json.loads(body).get("retry_after"))
+    except (ValueError, AttributeError):
+        pass
 
-    def test_no_events_late_night(self):
-        self.assertEqual(self.labels(at(2026, 12, 14, 23, 57)), [])
+    for value in candidates:
+        try:
+            return min(max(float(value), 0.0), MAX_RETRY_WAIT)
+        except (TypeError, ValueError):
+            continue
 
-    def test_one_event_per_weekday(self):
-        expected = [
-            (14, "AB Quiz"), (15, "Memory Match"), (16, "Boat Race"),
-            (17, "AB Quiz"), (18, "Memory Match"), (19, "Boat Race"),
-            (20, "Memory Match"),  # Sunday 14:10
-        ]
-        for day, event in expected:
-            with self.subTest(day=day):
-                self.assertEqual(self.labels(at(2026, 12, day, 14, 7)), [(event, "14:10")])
+    return min(2 ** attempt, MAX_RETRY_WAIT)
 
-    def test_sunday_rotation(self):
-        cases = [
-            (6, "AB Quiz"), (8, "Memory Match"), (10, "Boat Race"),
-            (12, "AB Quiz"), (14, "Memory Match"), (16, "Boat Race"),
-            (18, "AB Quiz"), (20, "Memory Match"), (22, "Boat Race"),
-        ]
-        for hour, event in cases:
-            with self.subTest(hour=hour):
-                self.assertEqual(
-                    self.labels(at(2026, 12, 13, hour, 7)), [(event, f"{hour:02d}:10")]
+
+def post_json(url, payload):
+    """POST JSON, retrying on rate limits (429) and server errors (5xx)."""
+    request = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+        },
+        method="POST",
+    )
+
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            with urlopen(request, timeout=15) as response:
+                if response.status not in (200, 204):
+                    raise RuntimeError(
+                        f"Discord returned status {response.status}"
+                    )
+                return
+
+        except HTTPError as error:
+            body = error.read().decode("utf-8", errors="replace")
+
+            # Deleted / invalid webhook. Not an IP-level 403, so don't treat
+            # 403 as dead: it can be a temporary Cloudflare block.
+            if error.code in (401, 404, 410):
+                raise DeadWebhook(f"HTTP {error.code}: {body}") from error
+
+            retryable = error.code == 429 or error.code >= 500
+            if not retryable or attempt == MAX_RETRIES:
+                print(
+                    f"Discord rejected notification "
+                    f"(HTTP {error.code}): {body}"
+                )
+                raise
+
+            wait = retry_delay(error, body, attempt)
+            print(
+                f"HTTP {error.code} from Discord; retry "
+                f"{attempt + 1}/{MAX_RETRIES} in {wait:.1f}s"
+            )
+            time.sleep(wait)
+
+
+def send_discord(webhook_url, event, start_time, test=False, now=None):
+    now = now or datetime.now(TIMEZONE)
+    payload = build_payload(event, start_time, now, test)
+    post_json(webhook_url, payload)
+    print(f"Discord reminder sent: {event}")
+
+
+def load_seen():
+    if not STATE_FILE.exists():
+        return set()
+
+    try:
+        return set(json.loads(STATE_FILE.read_text()))
+    except (json.JSONDecodeError, OSError):
+        return set()
+
+
+def save_seen(seen):
+    STATE_FILE.write_text(json.dumps(sorted(seen), indent=2))
+
+
+def prune_seen(seen, now):
+    """Drop records for events that started more than SEEN_TTL ago."""
+    cutoff = now - SEEN_TTL
+    kept = set()
+
+    for reminder_id in seen:
+        try:
+            start = datetime.fromisoformat(reminder_id.rsplit("|", 1)[1])
+        except (IndexError, ValueError):
+            continue  # malformed record
+
+        if start >= cutoff:
+            kept.add(reminder_id)
+
+    return kept
+
+
+def get_due_events(now):
+    due = []
+
+    # Today and tomorrow cover anything inside the reminder window.
+    for offset in range(2):
+        day = now.date() + timedelta(days=offset)
+        weekday = day.strftime("%A")
+
+        for event, schedule in EVENTS.items():
+            for time_text in schedule.get(weekday, []):
+                hour, minute = map(int, time_text.split(":"))
+
+                start = datetime(
+                    day.year, day.month, day.day,
+                    hour, minute,
+                    tzinfo=TIMEZONE,
                 )
 
-    def test_schedule_shape(self):
-        self.assertEqual(
-            reminders.EVERY_TWO_HOURS,
-            ["06:10", "08:10", "10:10", "12:10", "14:10",
-             "16:10", "18:10", "20:10", "22:10"],
-        )
-        for event, days in reminders.EVENTS.items():
-            with self.subTest(event=event):
-                self.assertEqual(sum(len(t) for t in days.values()), 21)
+                remaining = start - now
+
+                if timedelta(0) <= remaining <= REMINDER_WINDOW:
+                    due.append((event, start))
+
+    return due
 
 
-class Payload(unittest.TestCase):
-    def test_title_uses_actual_minutes_left(self):
-        start = at(2026, 12, 14, 8, 10)
-        for now, text in [
-            (at(2026, 12, 14, 8, 7), "starts in 3 minutes"),
-            (at(2026, 12, 14, 8, 9), "starts in 1 minute"),
-            (at(2026, 12, 14, 8, 10), "starts now"),
-        ]:
-            with self.subTest(text=text):
-                embed = reminders.build_payload("AB Quiz", start, now)["embeds"][0]
-                self.assertEqual(embed["title"], f"🐻 AB Quiz {text}!")
+def run_test_notification(subscribers):
+    failures = []
 
+    for subscriber in subscribers:
+        try:
+            send_discord(subscriber["webhookUrl"], "Test", None, test=True)
+        except (HTTPError, OSError, RuntimeError, DeadWebhook) as error:
+            print(
+                f"Failed to send test to subscriber "
+                f"{subscriber['id']}: {error}"
+            )
+            failures.append(subscriber["id"])
 
-class PostJson(unittest.TestCase):
-    def test_retries_429_using_retry_after(self):
-        err = http_error(429, headers={"Retry-After": "1.5"})
-        with patch("reminders.urlopen", side_effect=[err, ok()]) as urlopen, \
-             patch("reminders.time.sleep") as sleep:
-            reminders.post_json(HOOK, {})
-        self.assertEqual(urlopen.call_count, 2)
-        sleep.assert_called_once_with(1.5)
+        time.sleep(SEND_DELAY)
 
-    def test_uses_json_retry_after_when_no_header(self):
-        err = http_error(429, body=json.dumps({"retry_after": 2.0}).encode())
-        with patch("reminders.urlopen", side_effect=[err, ok()]), \
-             patch("reminders.time.sleep") as sleep:
-            reminders.post_json(HOOK, {})
-        sleep.assert_called_once_with(2.0)
-
-    def test_retry_wait_is_capped(self):
-        err = http_error(429, headers={"Retry-After": "9999"})
-        with patch("reminders.urlopen", side_effect=[err, ok()]), \
-             patch("reminders.time.sleep") as sleep:
-            reminders.post_json(HOOK, {})
-        sleep.assert_called_once_with(reminders.MAX_RETRY_WAIT)
-
-    def test_backs_off_on_server_error(self):
-        with patch("reminders.urlopen", side_effect=[http_error(500), ok()]), \
-             patch("reminders.time.sleep") as sleep:
-            reminders.post_json(HOOK, {})
-        sleep.assert_called_once_with(1)
-
-    def test_gives_up_after_max_retries(self):
-        errors = [http_error(429, headers={"Retry-After": "0"})
-                  for _ in range(reminders.MAX_RETRIES + 1)]
-        with patch("reminders.urlopen", side_effect=errors) as urlopen, \
-             patch("reminders.time.sleep") as sleep:
-            with self.assertRaises(HTTPError):
-                reminders.post_json(HOOK, {})
-        self.assertEqual(urlopen.call_count, reminders.MAX_RETRIES + 1)
-        self.assertEqual(sleep.call_count, reminders.MAX_RETRIES)
-
-    def test_bad_request_not_retried(self):
-        with patch("reminders.urlopen", side_effect=[http_error(400)]) as urlopen, \
-             patch("reminders.time.sleep") as sleep:
-            with self.assertRaises(HTTPError):
-                reminders.post_json(HOOK, {})
-        self.assertEqual(urlopen.call_count, 1)
-        sleep.assert_not_called()
-
-    def test_deleted_webhook_is_dead_and_not_retried(self):
-        with patch("reminders.urlopen", side_effect=[http_error(404)]) as urlopen, \
-             patch("reminders.time.sleep") as sleep:
-            with self.assertRaises(reminders.DeadWebhook):
-                reminders.post_json(HOOK, {})
-        self.assertEqual(urlopen.call_count, 1)
-        sleep.assert_not_called()
-
-
-class Prune(unittest.TestCase):
-    def test_prunes_old_and_malformed_keeps_recent(self):
-        now = at(2026, 12, 14, 8, 7)
-        seen = {
-            "a|AB Quiz|2026-12-01T08:10:00-07:00",   # old
-            "a|AB Quiz|2026-12-14T06:10:00-07:00",   # recent
-            "garbage",                               # malformed
-        }
-        self.assertEqual(
-            reminders.prune_seen(seen, now),
-            {"a|AB Quiz|2026-12-14T06:10:00-07:00"},
+    if failures:
+        raise RuntimeError(
+            f"Failed to send test notifications to "
+            f"{len(failures)} subscriber(s)."
         )
 
+    print("All test notifications sent successfully.")
 
-class MainFlow(unittest.TestCase):
-    NOW = at(2026, 12, 14, 8, 7)
-    ID_A = "a|AB Quiz|2026-12-14T08:10:00-07:00"
-    ID_B = "b|AB Quiz|2026-12-14T08:10:00-07:00"
 
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.state = Path(tmp.name) / "seen.json"
-        for p in [
-            patch.object(reminders, "STATE_FILE", self.state),
-            patch("reminders.time.sleep"),
-            patch.dict(os.environ, {"TEST_NOTIFICATION": "false"}),
-            patch("reminders.get_subscribers", return_value=SUBS),
-        ]:
-            p.start()
-            self.addCleanup(p.stop)
-        self.sent = []
+def main(now=None):
+    subscribers = get_subscribers()
 
-    def run_main(self, fail=None, now=None):
-        """fail(url) may raise to simulate Discord errors for a given webhook."""
-        self.sent = []
+    if not subscribers:
+        print("No active subscribers found.")
+        return
 
-        def fake_urlopen(request, timeout=None):
-            if fail:
-                fail(request.full_url)
-            self.sent.append(request.full_url)
-            return ok()
+    print(f"Active subscribers: {len(subscribers)}")
 
-        with patch("reminders.urlopen", side_effect=fake_urlopen):
-            reminders.main(now=now or self.NOW)
+    if os.getenv("TEST_NOTIFICATION", "false").lower() == "true":
+        run_test_notification(subscribers)
+        return
 
-    def saved(self):
-        return set(json.loads(self.state.read_text())) if self.state.exists() else set()
+    now = now or datetime.now(TIMEZONE)
+    seen = prune_seen(load_seen(), now)
+    due_events = get_due_events(now)
+    failures = []
+    deadline = time.monotonic() + RUN_BUDGET_SECONDS
 
-    def test_sends_once_per_subscriber_then_dedupes(self):
-        self.run_main()
-        self.assertEqual(sorted(self.sent), [s["webhookUrl"] for s in SUBS])
-        self.assertEqual(self.saved(), {self.ID_A, self.ID_B})
+    for event, start in due_events:
+        for subscriber in subscribers:
+            reminder_id = (
+                f"{subscriber['id']}|{event}|{start.isoformat()}"
+            )
 
-        self.run_main()  # same minute again, e.g. a duplicate/late workflow run
-        self.assertEqual(self.sent, [])
+            if reminder_id in seen:
+                print(f"Already reminded: {reminder_id}")
+                continue
 
-    def test_nothing_sent_when_no_event_due(self):
-        self.run_main(now=at(2026, 12, 14, 3, 0))
-        self.assertEqual(self.sent, [])
+            if time.monotonic() >= deadline:
+                print("Run time budget reached; deferring remaining sends.")
+                failures.append(reminder_id)
+                continue
 
-    def test_partial_failure_saves_successes_and_retries_failures(self):
-        def fail_b(url):
-            if url.endswith("/b"):
-                raise http_error(500)
+            print(
+                f"Sending {event} reminder to "
+                f"subscriber {subscriber['id']}"
+            )
 
-        with self.assertRaises(RuntimeError):
-            self.run_main(fail=fail_b)
-        self.assertEqual(self.sent, ["https://discord.test/a"])
-        self.assertEqual(self.saved(), {self.ID_A})
+            try:
+                send_discord(
+                    subscriber["webhookUrl"], event, start, now=now
+                )
+                seen.add(reminder_id)
+                save_seen(seen)  # persist right away so a crash can't re-send
 
-        self.run_main()  # b recovered
-        self.assertEqual(self.sent, ["https://discord.test/b"])
-        self.assertEqual(self.saved(), {self.ID_A, self.ID_B})
+            except DeadWebhook as error:
+                # Webhook was deleted: record it so we stop retrying every run.
+                print(
+                    f"::warning::Subscriber {subscriber['id']} webhook "
+                    f"is dead ({error}); skipping."
+                )
+                seen.add(reminder_id)
+                save_seen(seen)
 
-    def test_dead_webhook_does_not_fail_run_or_retry(self):
-        def dead_b(url):
-            if url.endswith("/b"):
-                raise http_error(404)
+            except (HTTPError, OSError, RuntimeError) as error:
+                print(
+                    f"Failed to send to subscriber "
+                    f"{subscriber['id']}: {error}"
+                )
+                failures.append(reminder_id)
 
-        self.run_main(fail=dead_b)  # must not raise
-        self.assertEqual(self.sent, ["https://discord.test/a"])
-        self.assertEqual(self.saved(), {self.ID_A, self.ID_B})
+            time.sleep(SEND_DELAY)
 
-        self.run_main()
-        self.assertEqual(self.sent, [])
+    save_seen(seen)  # also persists pruning
 
-    def test_run_budget_defers_remaining_sends(self):
-        with patch.object(reminders, "RUN_BUDGET_SECONDS", 0):
-            with self.assertRaises(RuntimeError):
-                self.run_main()
-        self.assertEqual(self.sent, [])
+    print(f"Checked schedule at {now.isoformat()}")
+    print(f"Events requiring reminders: {len(due_events)}")
 
-    def test_old_records_pruned_on_run(self):
-        self.state.write_text(json.dumps([
-            "a|AB Quiz|2026-12-01T08:10:00-07:00",
-            "a|AB Quiz|2026-12-14T06:10:00-07:00",
-        ]))
-        self.run_main(now=at(2026, 12, 14, 3, 0))
-        self.assertEqual(self.saved(), {"a|AB Quiz|2026-12-14T06:10:00-07:00"})
-
-    def test_test_notification_mode_sends_to_all_and_keeps_no_state(self):
-        with patch.dict(os.environ, {"TEST_NOTIFICATION": "true"}):
-            self.run_main(now=at(2026, 12, 14, 3, 0))
-        self.assertEqual(sorted(self.sent), [s["webhookUrl"] for s in SUBS])
-        self.assertFalse(self.state.exists())
+    if failures:
+        raise RuntimeError(
+            f"Failed to send {len(failures)} subscriber reminder(s)."
+        )
 
 
 if __name__ == "__main__":
-    unittest.main()
+    main()
