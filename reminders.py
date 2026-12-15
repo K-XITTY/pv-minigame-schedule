@@ -135,11 +135,11 @@ def send_discord(webhook_url, event, start_time, test=False):
     )
 
     try:
-    with urlopen(request, timeout=15) as response:
-        if response.status not in (200, 204):
-            raise RuntimeError(
-                f"Discord returned status {response.status}"
-            )
+        with urlopen(request, timeout=15) as response:
+            if response.status not in (200, 204):
+                raise RuntimeError(
+                    f"Discord returned status {response.status}"
+                )
 
     except HTTPError as error:
         error_details = error.read().decode("utf-8", errors="replace")
