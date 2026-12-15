@@ -36,6 +36,7 @@ jobs:
 
       - name: Run minigame reminders
         env:
+          PING_ROLE_ID: ${{ secrets.PING_ROLE_ID }}
           SUBSCRIBER_API_URL: ${{ secrets.SUBSCRIBER_API_URL }}
           SUBSCRIBER_API_KEY: ${{ secrets.SUBSCRIBER_API_KEY }}
           TEST_NOTIFICATION: ${{ inputs.test_notification || false }}
