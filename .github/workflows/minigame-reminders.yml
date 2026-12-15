@@ -4,7 +4,6 @@ name: PlayVille Minigame Reminders
 on:
   schedule:
     - cron: "2-59/5 * * * *"
-      timezone: "America/Denver"
 
   workflow_dispatch:
     inputs:
@@ -53,6 +52,7 @@ jobs:
 
             if ! git diff --cached --quiet; then
               git commit -m "Update minigame reminder history"
+              git pull --rebase
               git push
             fi
           fi
